@@ -5,10 +5,17 @@ Rules:
 - Explicit is better than implicit, i.e. claimctl will not suddenly create
   claims for you that are not configured
 - Avoid templating hell from k8s
+- claimctl is a generic utility, it should not have to treat any of the
+  providers differently. Each provider *may* set its own rules and conventions,
+  but the system should be extensible and there should be no tight coupling
+  between providers, especially no implicit one
 
 ## Open issues to resolve
 
-- How to handle reloads? E.g. cert changes, db changes port,
+- how can admins override settings that the distribution set in the distro wide
+  configs => need an override
+- do we need `on_change = reload`? it has many edge cases and requires a recent
+  systemd, maybe drop it
 
 ## Nomenclature
 
@@ -25,10 +32,14 @@ Naming: claims & resources must not contain `_`!
 - Claimctl puts everything into a database, probably sqlite in
   `/var/lib/claimctl/storage.sqlite`, guarded by a lock
 - database must be stored as 0600, belonging to `root` (it stores credentials)
+- secrets that claimctl stores are encrypted via `systemd-creds encrypt`, stored
+  encrypted and then copied into `/run/credstore.encrypted` for units to consume
 - DB is the **only** authoritative source of truth, no state reconstruction from
   current resources
 - Every resource claimed in the database must be fully identifiable, so not only
   the type, but also provider and parameters to prevent drift
+- A claim that has been applied is stored with the selected provider too, to
+  prevent a future config change from suddenly switching providers
 - Two claims for the same object are rejected by the DB, enforced via the identity
   of the claim (see `x-claimctl-identity`):
 ```sql
@@ -576,14 +587,14 @@ E.g. for PostgreSQL:
 `/usr/lib/claimctl/providers.d/postgresql-suse-container.toml`
 
 ```
-[Provider]
+[provider]
 resource-type = "postgresql"
 exclusive = false
 controller = "/usr/libexec/claimctl/postgresql-suse-container"
 # custom json schema for user supplied per-provider settings
 settings-schema = "postgresql-suse-container.settings.schema.json"
 
-[Settings]
+[settings]
 version-constraint = "<18; >16"
 ```
 
@@ -591,12 +602,12 @@ Or:
 `/usr/lib/claimctl/providers.d/postgresql-native.toml`
 
 ```
-[Provider]
+[provider]
 
 resource-type = "postgresql"
 controller = "/usr/libexec/claimctl/postgresql-native"
 
-[Settings]
+[settings]
 version-constraint = "==16"
 ```
 
@@ -612,23 +623,27 @@ providers must support the following operations:
 
 ### Switching providers & exclusivity
 
-- providers can be exclusive or not (see `[Provider]` section), with exclusive
-  providers, at most one of these providers can be in use (e.g. ingress−you can
+- providers can be exclusive or not (see `[provider]` section), with exclusive
+  providers: at most one of these providers can be in use (e.g. ingress−you can
   only have one for a host)
 - depending on exclusivity, switching behavior differs:
   * exclusive -> exclusive: delete first, recreate
   * all other cases: create first, switch each claim one by one
+- each claim can set a provider that it wants, but once a claim has been
+  created, it keeps using the provider, unless a drop in file explicitly
+  overrides the provider (this excludes the site-default values). Then the
+  provider switch is checked against the `x-claimctl-provider-switchable`
 
 
 ### Custom settings
 
 e.g. for Firewalld zone `/usr/lib/claimctl/providers.d/firewalld.toml`:
 ```toml
-[Provider]
+[provider]
 resource-type = "firewall"
 settings-schema = "firewalld.settings.schema.json"
 
-[Settings]
+[settings]
 zone = "public"
 ```
 
@@ -657,6 +672,21 @@ and the user could override that in an app via:
 zone = "dmz"
 ```
 
+### Input format
+
+```json
+{
+  // claim inputs from the toml as json
+  inputs: { ... },
+  // x-claimctl-ref references resolved to real objects
+  "resolved_refs": {
+     // this is would be one
+     "backend_port": { ... },
+     ...
+  }
+}
+```
+
 
 ### Output format
 
@@ -664,7 +694,7 @@ zone = "dmz"
 {
   "outputs": { ... },
   "units": ["unit1.service", "unit2.service"], // only when this is a deamon/binary
-  "renew_at": $date // optional, only when the resource expires
+  "renew_at": "$date", // optional, only when the resource expires
 }
 ```
 
@@ -685,17 +715,16 @@ Admin can set default providers in `/etc/claimctl/defaults.toml`:
 
 postgresql = "postgresql-container"
 firewall = "firewalld"
-certificate = "certbot"
+certificate = "certbot-http01"
 http_route = "apache-native"
 ```
 
 ## Claiming resources for an application
 
-E.g. forgejo:
+E.g. `forgejo.toml`:
 
 ```
 [app]
-name = "forgejo"
 units = ["forgejo.service"] # unit that is already existing, claimctl feeds it the outputs from the resources as credentials
 # this is the list of claims strictly required for the unit to start
 requires = ["db"]
@@ -705,10 +734,10 @@ consumes = ["db", "http-listen-port", "web"]
 on_change = "restart" | "reload" | "none"
 
 [claim.db]
+reclaim_policy = "retain"
 type = "postgresql"
 schema_version = "v1"
 name = "forgejo"
-reclaim_policy = "retain"
 version = ">= 16"
 extensions = [{ name = "pg_trgm" }]
 
@@ -756,12 +785,16 @@ provider = "postgresql-native" # claims can ask for a different provider, if pos
 - the keys `type`, `provider`, `provider_settings` and `shared_with`
   belong to claimctl and are not included in the validation
 
-Templating is supported in the same way as by systemd, so that you can
-e.g. create two forgejo instances or two mailservers, if you need them.
+- templating is supported in the same way as by systemd, so that you can
+  e.g. create two forgejo instances or two mailservers, if you need them
 
-For applications that don't read systemd credentials, supply a per app
-config-adapter, e.g. `claim2forgejo` which consumes the emitted values and
-writes them into forgejos config
+- for applications that don't read systemd credentials, supply a per app
+  config-adapter, e.g. `claim2forgejo` which consumes the emitted values and
+  writes them into forgejos config
+  => apps using this config-adapter must **never** use `on_change = reload`
+
+- the application name is the filename of the "main" claim in
+  `/usr/lib/claimctl/claims.d/` minus the `.toml`
 
 
 ### Sharing resources
@@ -770,7 +803,6 @@ writes them into forgejos config
 `my-wildcard-tls.toml`:
 ```toml
 [app]
-name = "my-wildcard-tls"
 
 [claim.wildcard]
 schema_version = "v1"
@@ -793,15 +825,16 @@ tls_cert = "my-wildcard-tls/wildcard" # matches $fname/$resource
 - Claims correspond to a systemd unit
 - the outputs of requested resources are stored in systemd credentials:
 ```ini
-LoadCredential=claim:/run/claimctl/outputs/forgejo@%i
+ImportCredential=claim_${app}_*
 ```
 - secrets created (indicated via `"x-claimctl-secret": true`) being are
   encrypted:
 ```ini
-LoadCredentialEncrypted=claim-secret:/run/claimctl/secrets/forgejo
+ImportCredential=claim-secret_${app}_*
 ```
-- each credential is called `claim_$claim_$fieldName` or
-  `claim-secret_$claim_$fieldName` for secrets
+- each credential is called `claim_$app_$claim_$fieldName` or
+  `claim-secret_$app_$claim_$fieldName` for secrets
+  **TODO:** how will we handle cross-references, e.g. `my-wildcard-tls/wildcard`?
 - claimctl has a oneshot service `claimctl-outputs@app.service` that would
   regenerate the credentials & encrypted credentials **on boot or explicit
   restarts**, so that the unit doesn't restart an application
@@ -810,6 +843,8 @@ LoadCredentialEncrypted=claim-secret:/run/claimctl/secrets/forgejo
 # /etc/systemd/system/forgejo.service.d/50-claimctl.conf
 [Unit]
 Requires=claimctl-outputs@forgejo.service
+# so that it gets called by a systemctl restart
+PartOf=claimctl-outputs@forgejo.service
 After=claimctl-outputs@forgejo.service
 [Service]
 LoadCredential=claim:/run/claimctl/outputs/forgejo
@@ -830,6 +865,7 @@ After=postgresql.service Apache.service
 - default behavior: restart
 - reload: runs `systemctl reload $unit`, but only for systemd >= 260 and only if
   the app supports reloads (opt-in the app claim toml)
+  and this is problematic with the config adapter
 - claimctl must emit a `RefreshOnReload=credentials` via a drop in into the unit
   if reload is set
 
@@ -850,12 +886,12 @@ After=postgresql.service Apache.service
 - More an admin provided ruleset, not necessarily for enforcing security as this
   will be run by the admin anyway
 - Could be used to e.g. enforce that port 8123 stays open
-- Policies are always evaluated against the complete planned state
+- Policies are always evaluated against the full current plan
 
 Policies live in `/usr/lib/claimctl/policies.d/` or `/etc/claimctl/policies.d/`
 
 ```toml
-[Policy]
+[policy]
 claim = "certificate"
 mode = "monitor|protect" # monitor just logs, protect fails
 expression = "yourCelExpressionHere" # could be multi line
@@ -871,11 +907,22 @@ expression = "yourCelExpressionHere" # could be multi line
 - `claimctl delete $claim` => delete the claim
 - `claimctl reconcile` (unsure, probably skip for now)
 
+### Tracked claims
+
+- only applications in `/usr/lib/claimctl/claims.d/` or `/etc/claimctl/claims.d`
+  can be applied, but their pure existence there means nothing
+- once you call `claimctl apply $claim`, an app becomes _tracked_ (it is stored
+  in the DB as tracked and optionally symlinked somewhere)
+
+
 ### plan
 
 - read the claims & all related configs
-- create a DAG and unravel it, find whether there are cycles
+- create a DAG (from the references between claims and the `requires` of their
+  providers) and unravel it, find whether there are cycles
 - abort on dependency cycles
+- allocate missing port numbers, then calculate the identity of each claim and
+  abort on conflicts
 - reconcile what needs to happen from state an DB
 - call each provider in order
 
@@ -893,7 +940,6 @@ rules:
 
 ```toml
 [app]
-name = "foo"
 
 [claim.listen-port]
 type = "port/v1"
