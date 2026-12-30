@@ -5,17 +5,15 @@ Rules:
 - Explicit is better than implicit, i.e. claimctl will not suddenly create
   claims for you that are not configured
 - Avoid templating hell from k8s
-- claimctl is a generic utility, it should not have to treat any of the
+- `claimctl` is a generic utility, it should not have to treat any of the
   providers differently. Each provider *may* set its own rules and conventions,
-  but the system should be extensible and there should be no tight coupling
+  but the system should be extendable and there should be no tight coupling
   between providers, especially no implicit one
 
 ## Open issues to resolve
 
 - how can admins override settings that the distribution set in the distro wide
-  configs => need an override
-- do we need `on_change = reload`? it has many edge cases and requires a recent
-  systemd, maybe drop it
+  configs => need an override mechanism
 
 ## Nomenclature
 
@@ -115,13 +113,6 @@ E.g. for PostgreSQL:
             "type": "string"
           }
         }
-      }
-    },
-    "preloaded_libraries": {
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
       }
     },
     "version": {
@@ -643,8 +634,12 @@ providers must support the following operations:
 - `read`: return the current state of a resource
 - `delete`: delete the supplied claim
 - `ensure`: ensure that the managed resource matches the provided claim, used
-  for apply, renew, update or repair. Must be **idempotent**
-- `ensure`, dry run: just like `ensure` but only try (for planning)
+  for apply, renew, update or repair. Must be **idempotent**: `claimctl` passes
+  `current_outputs` from the DB so stateless providers (e.g. ACME controllers
+  that keep no cert state or unencrypted keys on disk) can return existing
+  outputs unchanged when still valid and not due for renewal
+- `ensure`, dry run: just like `ensure` but only try (for planning), can return
+  placeholder values if need be
 
 ### Switching providers & exclusivity
 
@@ -700,18 +695,26 @@ and the user could override that in an app via:
 zone = "dmz"
 ```
 
+- validate the effective settings of the selected provider after merging its
+  defaults, `/etc` provider drop-ins and per-claim `provider_settings`
+- store the effective settings and their references in the DB for renewals
+
 ### Input format
 
 ```json
 {
   // claim inputs from the toml as json
-  inputs: { ... },
-  // x-claimctl-ref references resolved to real objects
+  "inputs": { ... },
+  // effective provider settings
+  "settings": { ... },
+  // previous outputs from the DB if already applied, null otherwise
+  "current_outputs": { ... },
+  // x-claimctl-ref references resolved to outputs, retaining input/settings structure
   "resolved_refs": {
-     // this is would be one
-     "backend_port": { ... },
-     ...
-  }
+    "backend_port": { ... },
+    ...
+  },
+  "resolved_settings_refs": { ... }
 }
 ```
 
@@ -721,8 +724,10 @@ zone = "dmz"
 ```json
 {
   "outputs": { ... },
-  "units": ["unit1.service", "unit2.service"], // only when this is a deamon/binary
-  "renew_at": "$date", // optional, only when the resource expires
+  // only when this is a deamon/binary, [] otherwise
+  "units": ["unit1.service", "unit2.service"],
+  // optional, only when the resource expires
+  "renew_at": "$date"
 }
 ```
 
@@ -730,24 +735,9 @@ zone = "dmz"
 
 - Controllers are ordinary executables communicating via stdin & FD3
 - Communication via json following a schema
-- Stateless binaries
-
-### Provider requirements
-
-- some providers have pre-requisites themselves, e.g. Certbot with HTTP01
-  challenge needs a route. They reference an existing claim via `requires`,
-  `providers.d/certbot-http01.toml`:
-```toml
-[provider]
-resource-type = "certificate"
-controller = "/usr/libexec/claimctl/certbot-http01"
-requires = ["acme-http01/challenge"] # matches $fname/$resource
-```
-- `requires` never creates a claim, if it is missing => plan fails
-- the referenced claim becomes a dependency of each claim that uses this provider
-  and is part of the DAG
-- the referenced claim doesn't need `shared_with`, but it cannot be deleted as
-  long as a claim depends on it
+- Stateless binaries, must not shell out to claimctl
+- receive the operation as `argv[1]`, inputs as json via `stdin` and return
+  outputs via `FD3`, then exit
 
 ### TLS & ACME challenges
 
@@ -891,7 +881,7 @@ requires = ["db"]
 # this is what the app itself actually uses for operations
 consumes = ["db", "http-listen-port", "web"]
 # what happens if any of the consumed claims changes
-on_change = "restart" | "reload" | "none"
+on_change = "restart" | "none"
 
 [claim.db]
 reclaim_policy = "retain"
@@ -976,6 +966,7 @@ shared_with = ["forgejo", "gitlab"]
 [claim.web]
 tls_cert = "my-wildcard-tls/wildcard" # matches $fname/$resource
 ```
+- `shared_with = ["*"]` shares a claim with every app on the host
 - missing links are errors and deleting a claim shared by more than one app is
   forbidden (it can be removed once all of them are gone)
 
@@ -1033,23 +1024,19 @@ Requires=postgresql.service #everything from required goes here
 Wants=Apache.service # everything not required goes here
 After=postgresql.service Apache.service
 ```
-### Application reloads
+### Application restarts
 
 - applications can define what should happen if one of their dependent resources
   changes
 - default behavior: restart
-- reload: runs `systemctl reload $unit`, but only for systemd >= 260 and only if
-  the app supports reloads (opt-in the app claim toml)
-  and this is problematic with the config adapter
-- claimctl must emit a `RefreshOnReload=credentials` via a drop in into the unit
-  if reload is set
-
+- applications will also get restarted if any of their **consumed** or
+  **required** dependencies changes
 
 ### claimctl-renew.timer
 
 - hourly systemd timer that checks whether any claims are due for renewal
 - everything for renewal is renewed via the respective provider
-- dependent apps get reloaded/restarted depending on how they configured it
+- dependent apps get restarted depending on how they configured it
 - must only use state from the DB, never read configs from disk
 - success => commit new state to DB
 - failure => mark resource renewal as failed, retry next time
@@ -1095,7 +1082,7 @@ expression = "yourCelExpressionHere" # could be multi line
   1. Re-run ensure on every downstream claim referencing it via `x-claimctl-ref`
   2. Only continue walking downstream if that claim's outputs also changed
   3. For every [app] whose consumes list contains a claim whose outputs changed, update
-     `/run/credstore*` and run on_change (reload / restart / none).
+     `/run/credstore*` and run on_change (restart or nothing).
 
 ### plan
 
@@ -1175,3 +1162,12 @@ values = { "vm.overcommit_memory" = "1" }
   key
 - a third app that wants `"vm.max_map_count" = "1048576"` => plan fails, as
   elasticsearch owns this key with a different value
+
+
+## Deferred - to be implemented later
+
+- `on_change`: reload, too many complications, too little benefit
+- `preloaded_libraries` for postgresql, it's a server feature and not a per DB
+  feature, just adds complexity
+- systemd-style templating, adds a lot of complexity for arguably little
+- proxies that issue certificates themselves (Traefik, Caddy, mod_md)
