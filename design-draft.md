@@ -24,10 +24,17 @@ Naming: claims & resources must not contain `_`!
 
 - Claimctl puts everything into a database, probably sqlite in
   `/var/lib/claimctl/storage.sqlite`, guarded by a lock
+- database must be stored as 0600, belonging to `root` (it stores credentials)
 - DB is the **only** authoritative source of truth, no state reconstruction from
   current resources
 - Every resource claimed in the database must be fully identifiable, so not only
   the type, but also provider and parameters to prevent drift
+- Two claims for the same object are rejected by the DB, enforced via the identity
+  of the claim (see `x-claimctl-identity`):
+```sql
+CREATE UNIQUE INDEX claim_identity
+  ON claims(type, provider, identity) WHERE shared = 0;
+```
 
 ## Resource Types
 
@@ -45,6 +52,7 @@ E.g. for PostgreSQL:
   "title": "PostgreSQL",
   "type": "object",
   "x-claimctl-provider-switchable": false,
+  "x-claimctl-identity": ["name"],
   "additionalProperties": false,
   "required": [
     "name",
@@ -183,6 +191,7 @@ Support references, e.g. for HTTPRoute, that references certificates:
   "type": "object",
   "additionalProperties": false,
   "x-claimctl-provider-switchable": true,
+  "x-claimctl-identity": ["hostname", "path_prefix"],
   "required": [
     "schema_version",
     "hostname"
@@ -206,15 +215,15 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "pattern": "^http://[^/?#@\\s]+/?$",
       "description": "HTTP upstream origin (host and optional port), for example http://127.0.0.1:3000. No userinfo, query, fragment or non-root path"
     },
-     "backend_port": {
-       "type": "string",
-       "minLength": 1,
-       "x-claimctl-ref": "urn:claimctl:port:v1",
-       "x-claimctl-ref-constraint": {
-         "properties": { "protocol": { "const": "tcp" } }
-       },
-       "description": "Port claim of the local application to forward to"
-     }
+    "backend_port": {
+      "type": "string",
+      "minLength": 1,
+      "x-claimctl-ref": "urn:claimctl:port:v1",
+      "x-claimctl-ref-constraint": {
+        "properties": { "protocol": { "const": "tcp" } }
+      },
+      "description": "Port claim of the local application to forward to"
+    },
     "tls_cert": {
       "type": "string",
       "minLength": 1,
@@ -266,9 +275,9 @@ Support references, e.g. for HTTPRoute, that references certificates:
     }
   },
   "oneOf": [
-     { "required": ["backend_port"] },
-     { "required": ["backend_url"] }
-   ],
+    { "required": ["backend_port"] },
+    { "required": ["backend_url"] }
+  ],
   "$defs": {
     "hostname": {
       "type": "string",
@@ -329,7 +338,7 @@ Certificate:
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:claimctl:certificate:v1",
   "title": "Certificate",
-  "description": "A managed TLS server certificate. The provider handles issuance, renewal and consumer notification",
+  "description": "A managed TLS server certificate. The provider handles issuance and renewal, claimctl notifies the consumers",
   "type": "object",
   "x-claimctl-provider-switchable": true,
   "additionalProperties": false,
@@ -389,7 +398,7 @@ Certificate:
     },
     "outputs": {
       "title": "Certificate outputs",
-      "description": "Provider output after successful issuance. File paths remain stable across renewals",
+      "description": "Provider output after successful issuance",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -445,6 +454,7 @@ Port type
   "title": "Port",
   "description": "A port binding belonging to an application",
   "type": "object",
+  "x-claimctl-identity": ["protocol", "number"],
   "x-claimctl-provider-switchable": true,
   "additionalProperties": false,
   "required": [
@@ -462,7 +472,9 @@ Port type
     },
     "number": {
       "type": "integer",
-      "description": "Port number"
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Port number. Allocated by claimctl if omitted"
     }
   },
   "$defs": {
@@ -478,6 +490,8 @@ Port type
       "properties": {
         "number": {
           "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
           "description": "Port number"
         },
         "protocol": {
@@ -497,6 +511,7 @@ Sysctl:
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:claimctl:sysctl:v1",
   "type": "object",
+  "x-claimctl-identity": [],
   "x-claimctl-shared": true,
   "additionalProperties": false,
   "required": ["schema_version", "values"],
@@ -522,13 +537,24 @@ Sysctl:
   e.g. DB encoding in some cases
 - `x-claimctl-provider-switchable`: true | false
   each type defines whether the provider can be switched or not **after** apply
+- `x-claimctl-identity`: list of fields that identify the real object behind a
+  claim, e.g. hostname & path for a http_route. Two claims with the same type,
+  provider and identity are about the same object.
+  Rules:
+  - calculated after merging the drop-ins and filling in the defaults
+  - same identity, not shared: plan fails
+  - same identity, shared: merged, see `x-claimctl-shared`
+  - empty list: there is only one such object per host, e.g. sysctl, SELinux
+    booleans
+  - not set: claims never collide, e.g. certificates
+  - identity changes: delete the old object, create a new one
 - `x-claimctl-shared`: a shared resource that can be set from multiple places,
-  e.g. sysctl.
+  e.g. sysctl. Defaults to false.
   Rules:
   - merging: tables are merged by key, everything else is not (especially not lists)
   - same value, different writer: co-owned
   - different writer, different value: plan fails
-  - laws owner leaves: once all owners go, the last value before claimctl took
+  - last owner leaves: once all owners go, the last value before claimctl took
     ownership is restored
 
 
@@ -674,7 +700,7 @@ units = ["forgejo.service"] # unit that is already existing, claimctl feeds it t
 # this is the list of claims strictly required for the unit to start
 requires = ["db"]
 # this is what the app itself actually uses for operations
-consumes = ["db", "web"]
+consumes = ["db", "http-listen-port", "web"]
 # what happens if any of the consumed claims changes
 on_change = "restart" | "reload" | "none"
 
@@ -690,11 +716,16 @@ extensions = [{ name = "pg_trgm" }]
 type = "certificate/v1" # includes schema_version = "v1" => reduce boilerplate
 # dns_names is host specific and must be set by the admin
 
+[claim.http-listen-port]
+type = "port/v1"
+protocol = "tcp"
+number = 3000
+
 [claim.web]
 type = "http_route"
 schema_version = "v1"
 # hostname is host specific and must be set by the admin
-backend_url = "http://127.0.0.1:3000"
+backend_port = "http-listen-port" # also a x-claimctl-ref, resolves to the port type
 tls_cert = "my-custom-cert" # this is referenced via a x-claimctl-ref and resolves the certificate type
 path_prefix = "/forgejo"
 strip_prefix = true
@@ -862,14 +893,59 @@ rules:
 
 ```toml
 [app]
-name = foo
+name = "foo"
 
-[claim.listen_port]
+[claim.listen-port]
 type = "port/v1"
 protocol = "tcp"
 number = 3000 # or leave it out to get a random one
 
 [claim.web]
 type = "http_route/v1"
-backend_port = "listen_port"
+hostname = "foo.example.com"
+backend_port = "listen-port"
 ```
+
+### Conflicting routes
+
+`forgejo.toml`:
+```toml
+[claim.web]
+type = "http_route/v1"
+hostname = "git.example.com"
+backend_port = "http"
+```
+
+`gitlab.toml`:
+```toml
+[claim.web]
+type = "http_route/v1"
+hostname = "git.example.com"
+backend_port = "http"
+```
+
+- both have the identity `["git.example.com", "/"]` and http_route is not shared
+  => plan fails and tells the admin that `forgejo/web` already owns it
+- with `path_prefix = "/gitlab"` the identity is `["git.example.com", "/gitlab"]`
+  => no conflict
+
+### Shared sysctls
+
+`elasticsearch.toml`:
+```toml
+[claim.kernel]
+type = "sysctl/v1"
+values = { "vm.max_map_count" = "262144" }
+```
+
+`redis.toml`:
+```toml
+[claim.kernel]
+type = "sysctl/v1"
+values = { "vm.overcommit_memory" = "1" }
+```
+
+- both have the identity `[]`, but sysctl is shared => merged, each app owns its
+  key
+- a third app that wants `"vm.max_map_count" = "1048576"` => plan fails, as
+  elasticsearch owns this key with a different value
