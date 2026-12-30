@@ -204,11 +204,8 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "const": "v1"
     },
     "hostname": {
-      "anyOf": [
-        { "const": "*" },
-        { "$ref": "#/$defs/hostname" }
-      ],
-      "description": "External DNS hostname, without scheme or port. * matches every hostname"
+      "$ref": "#/$defs/hostname",
+      "description": "External DNS hostname, without scheme or port."
     },
     "path_prefix": {
       "$ref": "#/$defs/pathPrefix",
@@ -228,7 +225,7 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "x-claimctl-ref-constraint": {
         "properties": { "protocol": { "const": "tcp" } }
       },
-      "description": "Port claim of the local application to forward to"
+      "description": "Port claim on the local host to forward to"
     },
     "tls_cert": {
       "type": "string",
@@ -301,6 +298,8 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "url",
+        "hostname",
         "port",
         "scheme",
         "path_prefix"
@@ -310,11 +309,10 @@ Support references, e.g. for HTTPRoute, that references certificates:
           "type": "string",
           "format": "uri",
           "pattern": "^https?://",
-          "description": "Canonical external application URL including the path prefix and a trailing slash. Omitted if the claimed hostname is *"
+          "description": "Canonical external application URL including the path prefix and a trailing slash."
         },
         "hostname": {
-          "$ref": "#/$defs/hostname",
-          "description": "Omitted if the claimed hostname is *"
+          "$ref": "#/$defs/hostname"
         },
         "port": {
           "type": "integer",
@@ -338,13 +336,10 @@ Support references, e.g. for HTTPRoute, that references certificates:
 ```
 
 Routing rules that every http_route provider must implement:
-- the longest matching `path_prefix` wins, if there are multiple, then a specific
-  hostname wins over `*`
-- `*` routes also apply to hostnames that have their own routes. E.g. Apache
-  selects the vhost by hostname first, so the provider must add the `*` routes to
-  each vhost
+- for a given hostname, the longest matching `path_prefix` wins
 - routes without `tls_cert` are served via plain HTTP on port 80
-- `redirect_https` only applies to the route itself and not to the whole hostname
+- `redirect_https` only applies to the matching route and not to the whole
+  hostname, i.e. match the HTTP route before redirecting
 
 Certificate:
 ```json
@@ -541,10 +536,14 @@ Sysctl:
 
 ### Special markers
 
-- `x-claimctl-ref`: this field is a string, but the string references a
-  resources with the specified schema
-- `x-claimctl-ref-constraint`: a json schema that restricts the referenced type
-  further
+- `x-claimctl-ref`: this string references a resource with the specified
+  schema. Also supported in array items and in provider settings schemas.
+  References in provider settings of the selected provider are treated the
+  same as references in the resource schema (DAG, sharing, deletion, updates).
+  Cross-app references require an applied, shared claim; referenced claims
+  cannot be deleted while in use.
+- `x-claimctl-ref-constraint`: a json schema that restricts the effective inputs
+  of the referenced resource further
 - `x-claimctl-secret`: true for values that are to be encrypted when passed to
   the application
 - `x-claimctl-immutable`: true for values that cannot be changed after apply,
@@ -680,18 +679,24 @@ and the user could override that in an app via:
 zone = "dmz"
 ```
 
+- validate the effective settings of the selected provider after merging its
+  defaults and the per-claim overrides
+- store the effective settings and their references in the DB for renewals
+
 ### Input format
 
 ```json
 {
   // claim inputs from the toml as json
-  inputs: { ... },
-  // x-claimctl-ref references resolved to real objects
+  "inputs": { ... },
+  "settings": { ... }, // effective provider settings
+  // x-claimctl-ref references resolved to real objects, retaining the
+  // structure of the inputs or settings (e.g. arrays)
   "resolved_refs": {
-     // this is would be one
      "backend_port": { ... },
      ...
-  }
+  },
+  "resolved_settings_refs": { ... }
 }
 ```
 
@@ -712,57 +717,115 @@ zone = "dmz"
 - Communication via json following a schema
 - Stateless binaries
 
-### Provider requirements
-
-- some providers have pre-requisites themselves, e.g. Certbot with HTTP01
-  challenge needs a route. They reference an existing claim via `requires`,
-  `providers.d/certbot-http01.toml`:
-```toml
-[provider]
-resource-type = "certificate"
-controller = "/usr/libexec/claimctl/certbot-http01"
-requires = ["acme-http01/challenge"] # matches $fname/$resource
-```
-- `requires` never creates a claim, if it is missing => plan fails
-- the referenced claim becomes a dependency of each claim that uses this provider
-  and is part of the DAG
-- the referenced claim doesn't need `shared_with`, but it cannot be deleted as
-  long as a claim depends on it
-
 ### TLS & ACME challenges
 
-- the HTTP01 challenge is an ordinary http_route claim: ingress providers know
-  nothing about ACME and ACME providers only know the http_route type
-- the claim is shipped in its own package together with a tiny static file server
-  and is used by all HTTP01 providers,
+- HTTP01 challenges use ordinary http_route claims for each requested hostname,
+  without TLS. The administrator configures them via drop-ins.
+- a shared, socket activated static file server serves
+  `/run/acme-http01` read-only on 127.0.0.1:880 (socket bound by systemd,
+  only ACME clients can write to the webroot),
   `/usr/lib/claimctl/claims.d/acme-http01.toml`:
 ```toml
 [app]
-units = ["acme-http01.service"] # serves /run/acme-http01, unprivileged & socket activated
+units = ["acme-http01.socket"]
 
 [claim.http]
 type = "port/v1"
 protocol = "tcp"
-number = 880 # must be < 1024, or else any local user could grab it and get certificates for this host
+number = 880
+```
+- the administrator shares the port with applications that use it, e.g.
+  `/etc/claimctl/claims.d/acme-http01.d/10-sharing.toml`:
+```toml
+[claim.http]
+shared_with = ["forgejo"]
+```
+- apply acme-http01 and enable its socket before applying dependent claims:
+  `claimctl apply acme-http01`, then `systemctl enable --now acme-http01.socket`
+- `/usr/lib/claimctl/providers.d/certbot-http01.toml`:
+```toml
+[provider]
+resource-type = "certificate"
+controller = "/usr/libexec/claimctl/certbot-http01"
+settings-schema = "certbot-http01.settings.schema.json"
+
+[settings]
+webroot = "/run/acme-http01"
+```
+- `certbot-http01.settings.schema.json`:
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:claimctl-settings:certbot-http01:v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["webroot", "challenge_routes"],
+  "properties": {
+    "webroot": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "challenge_routes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "x-claimctl-ref": "urn:claimctl:http_route:v1",
+        "x-claimctl-ref-constraint": {
+          "required": ["path_prefix"],
+          "properties": {
+            "path_prefix": { "const": "/.well-known/acme-challenge" },
+            "redirect_https": { "const": false },
+            "strip_prefix": { "const": false }
+          },
+          "not": {
+            "anyOf": [
+              { "required": ["tls_cert"] },
+              { "required": ["allowed_cidrs"] }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
+```
+- the admin configures the challenge route and the certificate provider,
+  e.g. `/etc/claimctl/claims.d/forgejo.d/30-http01.toml`:
+```toml
+[claim.my-custom-cert]
+provider = "certbot-http01"
+dns_names = ["git.example.com"]
+
+[claim.my-custom-cert.provider_settings.certbot-http01]
+challenge_routes = ["challenge"]
 
 [claim.challenge]
 type = "http_route/v1"
-hostname = "*"
+hostname = "git.example.com"
 path_prefix = "/.well-known/acme-challenge"
-backend_port = "http"
+backend_port = "acme-http01/http"
+
+[claim.web]
+hostname = "git.example.com"
+tls_cert = "my-custom-cert"
 ```
+- the certificate provider validates that the challenge routes cover all
+  requested DNS names (one route per hostname, no wildcard certificates)
+  and that they serve the configured webroot before attempting issuance
 - the DAG has no cycle:
 ```
-forgejo/web -> forgejo/my-custom-cert -> acme-http01/challenge -> acme-http01/http
+forgejo/web -> forgejo/my-custom-cert -> forgejo/challenge -> acme-http01/http
 ```
-- certificate providers write the token into
-  `/run/acme-http01/.well-known/acme-challenge/`, works with every ACME client
+- certificate providers write the token into `$webroot/.well-known/acme-challenge/`,
+  works with every ACME client
   that supports a webroot:
   * certbot: `certonly --webroot -w /run/acme-http01`
   * dehydrated: `WELLKNOWN=/run/acme-http01/.well-known/acme-challenge`
-- DNS01, internal CAs or already existing certificate files don't need a route =>
-  no `requires`. DNS01 is also the way to go for hosts without an ingress (e.g.
-  only a mailserver)
+- DNS01, internal CAs or already existing certificate files don't need challenge
+  routes. DNS01 is also the way to go for hosts without an ingress (e.g. only a
+  mailserver)
 - the http_route provider receives the certificate & key as PEM, writes them to
   disk and reloads the proxy. On renewal, claimctl calls `ensure` for every
   http_route that references the certificate
@@ -1004,8 +1067,8 @@ expression = "yourCelExpressionHere" # could be multi line
 ### plan
 
 - read the claims & all related configs
-- create a DAG (from the references between claims and the `requires` of their
-  providers) and unravel it, find whether there are cycles
+- create a DAG (from the references in claim inputs and effective provider
+  settings) and unravel it, find whether there are cycles
 - abort on dependency cycles
 - reconcile what needs to happen from state an DB
 - call each provider in order
