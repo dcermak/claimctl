@@ -204,8 +204,11 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "const": "v1"
     },
     "hostname": {
-      "$ref": "#/$defs/hostname",
-      "description": "External DNS hostname, without scheme or port."
+      "anyOf": [
+        { "const": "*" },
+        { "$ref": "#/$defs/hostname" }
+      ],
+      "description": "External DNS hostname, without scheme or port. * matches every hostname"
     },
     "path_prefix": {
       "$ref": "#/$defs/pathPrefix",
@@ -235,7 +238,7 @@ Support references, e.g. for HTTPRoute, that references certificates:
     },
     "redirect_https": {
       "type": "boolean",
-      "description": "Redirect incoming HTTP requests to HTTPS. Defaults to true when tls_cert is present and false otherwise. May only be enabled when tls_cert is present"
+      "description": "Redirect incoming HTTP requests for this route to HTTPS, other routes are not affected. Defaults to true when tls_cert is present and false otherwise. May only be enabled when tls_cert is present"
     },
     "strip_prefix": {
       "type": "boolean",
@@ -298,8 +301,6 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "url",
-        "hostname",
         "port",
         "scheme",
         "path_prefix"
@@ -309,10 +310,11 @@ Support references, e.g. for HTTPRoute, that references certificates:
           "type": "string",
           "format": "uri",
           "pattern": "^https?://",
-          "description": "Canonical external application URL including the path prefix and a trailing slash."
+          "description": "Canonical external application URL including the path prefix and a trailing slash. Omitted if the claimed hostname is *"
         },
         "hostname": {
-          "$ref": "#/$defs/hostname"
+          "$ref": "#/$defs/hostname",
+          "description": "Omitted if the claimed hostname is *"
         },
         "port": {
           "type": "integer",
@@ -334,6 +336,15 @@ Support references, e.g. for HTTPRoute, that references certificates:
   }
 }
 ```
+
+Routing rules that every http_route provider must implement:
+- the longest matching `path_prefix` wins, if there are multiple, then a specific
+  hostname wins over `*`
+- `*` routes also apply to hostnames that have their own routes. E.g. Apache
+  selects the vhost by hostname first, so the provider must add the `*` routes to
+  each vhost
+- routes without `tls_cert` are served via plain HTTP on port 80
+- `redirect_https` only applies to the route itself and not to the whole hostname
 
 Certificate:
 ```json
@@ -701,6 +712,62 @@ zone = "dmz"
 - Communication via json following a schema
 - Stateless binaries
 
+### Provider requirements
+
+- some providers have pre-requisites themselves, e.g. Certbot with HTTP01
+  challenge needs a route. They reference an existing claim via `requires`,
+  `providers.d/certbot-http01.toml`:
+```toml
+[provider]
+resource-type = "certificate"
+controller = "/usr/libexec/claimctl/certbot-http01"
+requires = ["acme-http01/challenge"] # matches $fname/$resource
+```
+- `requires` never creates a claim, if it is missing => plan fails
+- the referenced claim becomes a dependency of each claim that uses this provider
+  and is part of the DAG
+- the referenced claim doesn't need `shared_with`, but it cannot be deleted as
+  long as a claim depends on it
+
+### TLS & ACME challenges
+
+- the HTTP01 challenge is an ordinary http_route claim: ingress providers know
+  nothing about ACME and ACME providers only know the http_route type
+- the claim is shipped in its own package together with a tiny static file server
+  and is used by all HTTP01 providers,
+  `/usr/lib/claimctl/claims.d/acme-http01.toml`:
+```toml
+[app]
+units = ["acme-http01.service"] # serves /run/acme-http01, unprivileged & socket activated
+
+[claim.http]
+type = "port/v1"
+protocol = "tcp"
+number = 880 # must be < 1024, or else any local user could grab it and get certificates for this host
+
+[claim.challenge]
+type = "http_route/v1"
+hostname = "*"
+path_prefix = "/.well-known/acme-challenge"
+backend_port = "http"
+```
+- the DAG has no cycle:
+```
+forgejo/web -> forgejo/my-custom-cert -> acme-http01/challenge -> acme-http01/http
+```
+- certificate providers write the token into
+  `/run/acme-http01/.well-known/acme-challenge/`, works with every ACME client
+  that supports a webroot:
+  * certbot: `certonly --webroot -w /run/acme-http01`
+  * dehydrated: `WELLKNOWN=/run/acme-http01/.well-known/acme-challenge`
+- DNS01, internal CAs or already existing certificate files don't need a route =>
+  no `requires`. DNS01 is also the way to go for hosts without an ingress (e.g.
+  only a mailserver)
+- the http_route provider receives the certificate & key as PEM, writes them to
+  disk and reloads the proxy. On renewal, claimctl calls `ensure` for every
+  http_route that references the certificate
+- out of scope for now: proxies that issue certificates themselves (Traefik,
+  Caddy, mod_md)
 
 
 ## Site Defaults
