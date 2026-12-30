@@ -135,14 +135,6 @@ E.g. for PostgreSQL:
     "tls_required": {
       "type": "boolean",
       "description": "Require TLS for database connections"
-    },
-    "reclaim_policy": {
-      "type": "string",
-      "enum": [
-        "retain",
-        "delete"
-      ],
-      "default": "retain"
     }
   },
   "not": {
@@ -579,6 +571,8 @@ Sysctl:
 - perform privileged operations, thus no extra isolation is used (for now)
 - persistent resources or resources that require a one-shot registration supply
   `systemd` units back to `claimctl` in the output
+- providers must carefully launch suprocesses so that these do not inherit the
+  providers file descriptors and would steal FD3
 - providers are either supplied by the OS package manager
   (e.g. claimctl-provider-postgresql-native) which then bring all their
   dependencies
@@ -633,6 +627,9 @@ providers must support the following operations:
   created, it keeps using the provider, unless a drop in file explicitly
   overrides the provider (this excludes the site-default values). Then the
   provider switch is checked against the `x-claimctl-provider-switchable`
+- an exclusive provider gets the full list of all active claims against it and
+  the new one being requested. This makes exclusive providers pure functions and
+  it allows to catch issues like multiple certificates against the same host on
 
 
 ### Custom settings
@@ -782,8 +779,8 @@ provider = "postgresql-native" # claims can ask for a different provider, if pos
 
 - each claim is validated against the schema of their type **after** merging the
   drop-ins
-- the keys `type`, `provider`, `provider_settings` and `shared_with`
-  belong to claimctl and are not included in the validation
+- the keys `type`, `provider`, `provider_settings`, `reclaim_policy` and
+  `shared_with` belong to claimctl and are not included in the validation
 
 - templating is supported in the same way as by systemd, so that you can
   e.g. create two forgejo instances or two mailservers, if you need them
@@ -818,6 +815,21 @@ tls_cert = "my-wildcard-tls/wildcard" # matches $fname/$resource
 ```
 - missing links are errors and deleting a claim shared by more than one app is
   forbidden (it can be removed once all of them are gone)
+
+
+### Resource deletion
+
+- `reclaim_policy` is a per claim setting, `retain` or `delete`
+- state-full providers can set `x-claimctl-reclaimable`: true, which indicates
+  to claimctl that a resource can be retained after claim deletion
+- the distribution wide settings should omit setting `reclaim_policy` unless it
+  is crucially important for that application. The setting should be left for
+  the admin
+
+behavior on claimctl delete:
+- reclaim_policy: delete => purge & remove from sqlite
+- reclaim_policy: retain => keep, state of claim goes into `state = 'retained'`
+  => can be rebound later to the **same** app
 
 
 ## Systemd Integration
@@ -880,7 +892,6 @@ After=postgresql.service Apache.service
 - failure => mark resource renewal as failed, retry next time
 
 
-
 ## Admission Control
 
 - More an admin provided ruleset, not necessarily for enforcing security as this
@@ -914,6 +925,14 @@ expression = "yourCelExpressionHere" # could be multi line
 - once you call `claimctl apply $claim`, an app becomes _tracked_ (it is stored
   in the DB as tracked and optionally symlinked somewhere)
 
+### update rules
+
+- Whenever any claim's outputs change (during apply or renew), walk downstream
+  edges in the DAG:
+  1. Re-run ensure on every downstream claim referencing it via `x-claimctl-ref`
+  2. Only continue walking downstream if that claim's outputs also changed
+  3. For every [app] whose consumes list contains a claim whose outputs changed, update
+     `/run/credstore*` and run on_change (reload / restart / none).
 
 ### plan
 
@@ -921,15 +940,13 @@ expression = "yourCelExpressionHere" # could be multi line
 - create a DAG (from the references between claims and the `requires` of their
   providers) and unravel it, find whether there are cycles
 - abort on dependency cycles
-- allocate missing port numbers, then calculate the identity of each claim and
-  abort on conflicts
 - reconcile what needs to happen from state an DB
 - call each provider in order
 
 rules:
-- secrets are created by claimctl, not the provider; they are committed
-  immediately to the DB and the provider is then called with the value to not
-  loose the credential on crash
+- secrets are created by the provider, so that claimctl doesn't have to know the
+  constraints of each password. They are then encrypted and committed
+  immediately to the DB
 - before calling a provider, persist the intended changes in the DB in a journal
   first for crash recovery
 
