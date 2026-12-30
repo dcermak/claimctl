@@ -858,7 +858,7 @@ Policies live in `/usr/lib/claimctl/policies.d/` or `/etc/claimctl/policies.d/`
 [Policy]
 claim = "certificate"
 mode = "monitor|protect" # monitor just logs, protect fails
-expression = "yourCellExpressionHere" # could be multi line
+expression = "yourCelExpressionHere" # could be multi line
 ```
 
 ## UX
