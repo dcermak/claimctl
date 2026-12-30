@@ -228,7 +228,7 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "x-claimctl-ref-constraint": {
         "properties": { "protocol": { "const": "tcp" } }
       },
-      "description": "Port claim of the local application to forward to"
+      "description": "Port claim on the local host to forward to"
     },
     "tls_cert": {
       "type": "string",
@@ -260,26 +260,39 @@ Support references, e.g. for HTTPRoute, that references certificates:
       "description": "Maximum allowed HTTP request body size in bytes. Defaults to the provider's limit if omitted."
     }
   },
-  "if": {
-    "required": [
-      "tls_cert"
-    ]
-  },
-  "then": {
-    "properties": {
-      "redirect_https": {
-        "default": true
+  "allOf": [
+    {
+      "if": {
+        "properties": { "hostname": { "const": "*" } },
+        "required": ["hostname"]
+      },
+      "then": {
+        "not": { "required": ["tls_cert"] }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "tls_cert"
+        ]
+      },
+      "then": {
+        "properties": {
+          "redirect_https": {
+            "default": true
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "redirect_https": {
+            "const": false,
+            "default": false
+          }
+        }
       }
     }
-  },
-  "else": {
-    "properties": {
-      "redirect_https": {
-        "const": false,
-        "default": false
-      }
-    }
-  },
+  ],
   "oneOf": [
     { "required": ["backend_port"] },
     { "required": ["backend_url"] }
@@ -305,6 +318,10 @@ Support references, e.g. for HTTPRoute, that references certificates:
         "scheme",
         "path_prefix"
       ],
+      "dependentRequired": {
+        "url": ["hostname"],
+        "hostname": ["url"]
+      },
       "properties": {
         "url": {
           "type": "string",
@@ -342,7 +359,7 @@ Routing rules that every http_route provider must implement:
   hostname wins over `*`
 - `*` routes also apply to hostnames that have their own routes. E.g. Apache
   selects the vhost by hostname first, so the provider must add the `*` routes to
-  each vhost
+  the default HTTP vhost and each named HTTP vhost
 - routes without `tls_cert` are served via plain HTTP on port 80
 - `redirect_https` only applies to the route itself and not to the whole hostname
 
@@ -541,10 +558,12 @@ Sysctl:
 
 ### Special markers
 
-- `x-claimctl-ref`: this field is a string, but the string references a
-  resources with the specified schema
-- `x-claimctl-ref-constraint`: a json schema that restricts the referenced type
-  further
+- `x-claimctl-ref`: this string references a resource with the specified schema.
+  Also supported in array items and in provider `settings-schema`. References in
+  the effective settings of the selected provider are treated the same as
+  references in the resource schema (DAG, sharing, deletion, updates)
+- `x-claimctl-ref-constraint`: a json schema that restricts the effective inputs
+  of the referenced resource further
 - `x-claimctl-secret`: true for values that are to be encrypted when passed to
   the application
 - `x-claimctl-immutable`: true for values that cannot be changed after apply,
@@ -574,7 +593,8 @@ Sysctl:
 
 ## Providers
 
-- Registrations happens via toml drop ins in `/usr/lib/claimctl/providers.d/`
+- Registrations happen via toml files in `/usr/lib/claimctl/providers.d/`, with
+  admin overrides in `/etc/claimctl/providers.d/${providerName}.d/*.toml`
 - Communication happens via stdin (json in) & FD3 (json reply out), by `claimctl`
   invoking the provider binary/executable via `execve` with a sanitized process
   env and on exit the process group is killed completely
@@ -731,43 +751,119 @@ requires = ["acme-http01/challenge"] # matches $fname/$resource
 
 ### TLS & ACME challenges
 
-- the HTTP01 challenge is an ordinary http_route claim: ingress providers know
-  nothing about ACME and ACME providers only know the http_route type
-- the claim is shipped in its own package together with a tiny static file server
-  and is used by all HTTP01 providers,
-  `/usr/lib/claimctl/claims.d/acme-http01.toml`:
+This kinda awkward song&dance is necessary to remove a circular dependency
+between the TLS cert provider and the http_route
+
+- the HTTP01 challenge uses ordinary `port` and `http_route` claims: ingress
+  providers know nothing about ACME and ACME providers only reference `port` and
+  `http_route` via `settings-schema`
+- shipped in `/usr/lib/claimctl/claims.d/acme-http01.toml` (only active once
+  applied via `claimctl apply acme-http01`):
 ```toml
 [app]
-units = ["acme-http01.service"] # serves /run/acme-http01, unprivileged & socket activated
 
-[claim.http]
+[claim.port]
 type = "port/v1"
 protocol = "tcp"
-number = 880 # must be < 1024, or else any local user could grab it and get certificates for this host
+# must be < 1024, or else any local user could grab it when idle and get certificates for this host
+number = 880
+# needs to be shared with any provider
+shared_with = ["*"]
 
 [claim.challenge]
 type = "http_route/v1"
 hostname = "*"
 path_prefix = "/.well-known/acme-challenge"
-backend_port = "http"
+backend_port = "port"
+# needs to be shared with any provider as well
+shared_with = ["*"]
 ```
+- `/usr/lib/claimctl/providers.d/certbot-http01.toml` (same pattern for
+  `dehydrated-http01`, `uacme-http01`, `lego-http01`):
+```toml
+[provider]
+resource-type = "certificate"
+controller = "/usr/libexec/claimctl/certbot-http01"
+settings-schema = "certbot-http01.settings.schema.json"
+
+[settings]
+listen_port = "acme-http01/port"
+challenge_routes = ["acme-http01/challenge"]
+```
+- `certbot-http01.settings.schema.json`:
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:claimctl-settings:certbot-http01:v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["listen_port", "challenge_routes"],
+  "properties": {
+    "listen_port": {
+      "type": "string",
+      "x-claimctl-ref": "urn:claimctl:port:v1",
+      "x-claimctl-ref-constraint": {
+        "required": ["number"],
+        "properties": {
+          "protocol": { "const": "tcp" },
+          "number": { "maximum": 1023 }
+        }
+      }
+    },
+    "challenge_routes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "x-claimctl-ref": "urn:claimctl:http_route:v1",
+        "x-claimctl-ref-constraint": {
+          "required": ["path_prefix"],
+          "properties": {
+            "path_prefix": { "const": "/.well-known/acme-challenge" },
+            "redirect_https": { "const": false },
+            "strip_prefix": { "const": false }
+          },
+          "not": {
+            "anyOf": [
+              { "required": ["tls_cert"] },
+              { "required": ["allowed_cidrs"] }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
+```
+- during `ensure`, the controller sets `FD_CLOEXEC` on FD3, checks
+  `listen_port < net.ipv4.ip_unprivileged_port_start`, and validates that
+  `challenge_routes` cover all requested `dns_names` (no wildcards)
+- when issuing or renewing, the controller spawns a tiny shared helper
+  (`/usr/libexec/claimctl/acme-http01-responder`) on `127.0.0.1:<listen_port>`
+  that drops privileges (`nobody`), chroots/Landlocks into a temporary
+  `/run/claimctl-acme-XXXXXX` directory, and serves
+  `/.well-known/acme-challenge/` read-only while the ACME client runs in webroot
+  mode:
+  * dehydrated: `WELLKNOWN=$tmpdir/.well-known/acme-challenge`
+  * certbot: `certonly --webroot -w $tmpdir` (with `/run` work/config dirs)
+  * uacme / lego: webroot pointed at `$tmpdir`
+- only the ACME account key persists in `/var/lib/claimctl/`; issued
+  certificates and private keys are returned on FD3 and encrypted in SQLite, and
+  the DB lock prevents concurrent `ensure` runs on `listen_port`
+- admins who forbid `hostname = "*"` can override `challenge_routes` in
+  `provider_settings` with per-hostname `http_route` claims
 - the DAG has no cycle:
 ```
-forgejo/web -> forgejo/my-custom-cert -> acme-http01/challenge -> acme-http01/http
+forgejo/web -> forgejo/my-custom-cert -> acme-http01/challenge -> acme-http01/port
+                                      \-> acme-http01/port
 ```
-- certificate providers write the token into
-  `/run/acme-http01/.well-known/acme-challenge/`, works with every ACME client
-  that supports a webroot:
-  * certbot: `certonly --webroot -w /run/acme-http01`
-  * dehydrated: `WELLKNOWN=/run/acme-http01/.well-known/acme-challenge`
-- DNS01, internal CAs or already existing certificate files don't need a route =>
-  no `requires`. DNS01 is also the way to go for hosts without an ingress (e.g.
-  only a mailserver)
+- DNS01, internal CAs or already existing certificate files don't need routes or
+  a challenge port. DNS01 is also the way to go for hosts without an ingress
+  (e.g. only a mailserver)
 - the http_route provider receives the certificate & key as PEM, writes them to
   disk and reloads the proxy. On renewal, claimctl calls `ensure` for every
   http_route that references the certificate
-- out of scope for now: proxies that issue certificates themselves (Traefik,
-  Caddy, mod_md)
 
 
 ## Site Defaults
@@ -1004,8 +1100,8 @@ expression = "yourCelExpressionHere" # could be multi line
 ### plan
 
 - read the claims & all related configs
-- create a DAG (from the references between claims and the `requires` of their
-  providers) and unravel it, find whether there are cycles
+- create a DAG (from the references in claim inputs and effective provider
+  settings) and unravel it, find whether there are cycles
 - abort on dependency cycles
 - reconcile what needs to happen from state an DB
 - call each provider in order
